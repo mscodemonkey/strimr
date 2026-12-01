@@ -58,6 +58,7 @@ final class SessionManager {
     @ObservationIgnored let versionSelectionStore: MediaVersionSelectionStore
     @ObservationIgnored let favoritesStore: FavoritesStore
     @ObservationIgnored private let settingsManager: SettingsManager
+    @ObservationIgnored private let currentUserProfilePreference: CurrentUserProfilePreferenceStore?
 
     private(set) var status: Status = .hydrating
     private(set) var loadingPhase: LoadingPhase = .preparing
@@ -85,6 +86,7 @@ final class SessionManager {
         accountStore: AccountStore? = nil,
         profileStore: ProfileStore? = nil,
         parentalPINStore: ParentalPINStore? = nil,
+        currentUserProfilePreference: CurrentUserProfilePreferenceStore? = nil,
     ) {
         let accountStore = accountStore ?? AccountStore()
         let profileStore = profileStore ?? ProfileStore()
@@ -102,6 +104,16 @@ final class SessionManager {
         self.versionSelectionStore = versionSelectionStore
         self.accountStore = accountStore
         self.profileStore = profileStore
+        #if os(tvOS)
+            #if DEBUG
+                self.currentUserProfilePreference = DemoMode.isEnabled
+                    ? nil : (currentUserProfilePreference ?? CurrentUserProfilePreferenceStore())
+            #else
+                self.currentUserProfilePreference = currentUserProfilePreference ?? CurrentUserProfilePreferenceStore()
+            #endif
+        #else
+            self.currentUserProfilePreference = currentUserProfilePreference
+        #endif
         #if os(tvOS)
             let availability = ServerAvailabilityMonitor()
         #else
@@ -235,23 +247,38 @@ final class SessionManager {
             status = .needsAccount
             return
         }
-        refreshAllPlexHomeUsers()
+        if profiles.isEmpty, !accountStore.plexAccounts.isEmpty {
+            await refreshAllPlexHomeUsers()
+        } else {
+            Task { await refreshAllPlexHomeUsers() }
+        }
         await resumeProfile()
     }
 
     private func resumeProfile() async {
         let profiles = profiles
-        let lastProfile = profileStore.activeProfileID.flatMap { id in profiles.first { $0.id == id } }
+        let persistedProfile = profileStore.activeProfileID.flatMap { id in profiles.first { $0.id == id } }
         // A child profile stays on: the picker would let the child pick another profile.
-        if let lastProfile, lastProfile.isChild, profileStore.hasLinks(lastProfile) {
-            await activate(lastProfile)
+        if let persistedProfile, persistedProfile.isChild, profileStore.hasLinks(persistedProfile) {
+            await activate(persistedProfile)
             return
         }
-        if profileStore.asksProfileOnLaunch, profiles.count > 1 {
-            status = .needsProfileSelection
-            return
+        let candidate: StrimrProfile?
+        if let preference = currentUserProfilePreference, preference.canRememberProfile {
+            if preference.isOptedOut {
+                status = .needsProfileSelection
+                return
+            }
+            candidate = preference.preferredProfileID
+                .flatMap { id in profiles.first { $0.id == id } }
+                ?? persistedProfile
+        } else {
+            if profileStore.asksProfileOnLaunch, profiles.count > 1 {
+                status = .needsProfileSelection
+                return
+            }
+            candidate = persistedProfile ?? (profiles.count == 1 ? profiles.first : nil)
         }
-        let candidate = lastProfile ?? (profiles.count == 1 ? profiles.first : nil)
         if let candidate, profileStore.hasLinks(candidate) {
             await activate(candidate)
         } else {
@@ -307,6 +334,7 @@ final class SessionManager {
         loadingPhase = .connection
         activeProfile = profile
         profileStore.setActiveProfile(profile.id)
+        currentUserProfilePreference?.remember(profileID: profile.id)
         registry.activate(profile: profile, links: links)
         await registry.waitForFirstReady(timeout: .seconds(3))
         guard activeProfile?.id == profile.id else { return }
@@ -361,6 +389,24 @@ final class SessionManager {
 
     func setAsksProfileOnLaunch(_ value: Bool) {
         profileStore.setAsksProfileOnLaunch(value)
+    }
+
+    var canRememberProfileForCurrentAppleTVUser: Bool {
+        currentUserProfilePreference?.canRememberProfile ?? false
+    }
+
+    var remembersProfileForCurrentAppleTVUser: Bool {
+        guard let activeProfile else { return false }
+        return currentUserProfilePreference?.preferredProfileID == activeProfile.id
+    }
+
+    func setRemembersProfileForCurrentAppleTVUser(_ remembers: Bool) {
+        guard let currentUserProfilePreference else { return }
+        if remembers, let activeProfile {
+            currentUserProfilePreference.optIn(profileID: activeProfile.id)
+        } else {
+            currentUserProfilePreference.optOut()
+        }
     }
 
     // MARK: - Return from background
@@ -473,9 +519,11 @@ final class SessionManager {
         }
     }
 
-    private func refreshAllPlexHomeUsers() {
-        for account in accountStore.plexAccounts {
-            Task { await refreshPlexHomeUsers(accountID: MediaAccount.plexID(account.id)) }
+    private func refreshAllPlexHomeUsers() async {
+        await withTaskGroup(of: Void.self) { group in
+            for account in accountStore.plexAccounts {
+                group.addTask { await self.refreshPlexHomeUsers(accountID: MediaAccount.plexID(account.id)) }
+            }
         }
     }
 
@@ -589,12 +637,13 @@ final class SessionManager {
                 .contains { $0.accountID == accountID }
         } ?? false
 
-        profileStore.removeAccount(accountID)
         do {
             try accountStore.remove(accountID: accountID)
         } catch {
             ErrorReporter.capture(error)
+            return
         }
+        profileStore.removeAccount(accountID)
         for user in homeUsers {
             accountStore.removeHomeToken(accountID: accountID, userUUID: user.uuid)
             accountStore.removeCachedResources(userUUID: user.uuid)
